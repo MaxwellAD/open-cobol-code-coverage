@@ -18,6 +18,7 @@
 # Get source and output file paths from CLI arguments. The combine program's
 # path is optional - see COMBINE_OUTPUT_FILE for its default.
 # ==============================================================================
+VERSION="0.3.0"
 QUIET=false
 POSITIONAL=()
 # Pass over the arguments once: flags are recognised wherever they sit, so the
@@ -26,9 +27,10 @@ POSITIONAL=()
 for arg in "$@"; do
     case "$arg" in
         --quiet) QUIET=true ;;
+        --version) echo "$VERSION"; exit 0 ;;
         -*)
             echo "Error: unknown option '$arg'" >&2
-            echo "Usage: $0 <source_file> <output_file> [<combine_output_file>] [--quiet]" >&2
+            echo "Usage: $0 <source_file> <output_file> [<combine_output_file>] [--quiet] [--version]" >&2
             exit 2
             ;;
         *) POSITIONAL+=("$arg") ;;
@@ -222,7 +224,7 @@ append_report_tail() {
 }
 
 if [[ -z "$SOURCE_FILE" || -z "$OUTPUT_FILE" ]]; then
-    echo "Usage: $0 <source_file> <output_file> [<combine_output_file>] [--quiet]"
+    echo "Usage: $0 <source_file> <output_file> [<combine_output_file>] [--quiet] [--version]"
     exit 1
 fi
 

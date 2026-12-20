@@ -10,7 +10,7 @@ Free and open source COBOL Code Coverage library
 ## How to use
 
 ``` bash
-./code-coverage-precompiler.sh <source file> <output file> [<combine output file>] [--quiet]
+./code-coverage-precompiler.sh <source file> <output file> [<combine output file>] [--quiet] [--version]
 ```
 
 The script reads the source file and builds the output file as a mirror with code coverage logic instrumented, which can be then passed onto a compiler of your choosing, I have been using GNU COBOL to test.
