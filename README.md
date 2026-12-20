@@ -10,12 +10,22 @@ Free and open source COBOL Code Coverage library
 ## How to use
 
 ``` bash
-./code-coverage-precompiler.sh <source file> <output file> [<combine output file>]
+./code-coverage-precompiler.sh <source file> <output file> [<combine output file>] [--quiet]
 ```
 
 The script reads the source file and builds the output file as a mirror with code coverage logic instrumented, which can be then passed onto a compiler of your choosing, I have been using GNU COBOL to test.
 
 It also writes a second program which merges the coverage of many runs into one report - see [Combining Coverage Across Runs](#combining-coverage-across-runs). It's written to the combine output file if given, otherwise next to the output file as `<PROGRAM-ID>-combine.cbl`.
+
+### Quiet mode
+
+``` bash
+./code-coverage-precompiler.sh <source file> <output file> [<combine output file>] --quiet
+```
+
+`--quiet` suppresses the `[+]`/`[-]` procedure division listing and the summary statistics box from the instrumented program's report, keeping only the report header, the raw `*COV*` data lines and the end of report. Useful for repeated test runs where the full listing just inflates the log files - the raw `*COV*` data is all that's needed for merging.
+
+Quiet and default runs are interchangeable: the fingerprint is computed from the instrumentation, not the report display, so `*COV*` lines from either mode carry the same fingerprint and can be mixed in the same combine input. The combine program always generates the full report regardless of this flag. The flag can sit anywhere on the command line, so the optional combine output file can be omitted when using it.
 
 ## Example
 

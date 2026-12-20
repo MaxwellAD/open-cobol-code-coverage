@@ -18,9 +18,25 @@
 # Get source and output file paths from CLI arguments. The combine program's
 # path is optional - see COMBINE_OUTPUT_FILE for its default.
 # ==============================================================================
-SOURCE_FILE=$1
-OUTPUT_FILE=$2
-COMBINE_OUTPUT_FILE=$3
+QUIET=false
+POSITIONAL=()
+# Pass over the arguments once: flags are recognised wherever they sit, so the
+# optional third positional can be omitted, and a flag in a positional slot
+# errors out instead of ending up as a path.
+for arg in "$@"; do
+    case "$arg" in
+        --quiet) QUIET=true ;;
+        -*)
+            echo "Error: unknown option '$arg'" >&2
+            echo "Usage: $0 <source_file> <output_file> [<combine_output_file>] [--quiet]" >&2
+            exit 2
+            ;;
+        *) POSITIONAL+=("$arg") ;;
+    esac
+done
+SOURCE_FILE=${POSITIONAL[0]:-}
+OUTPUT_FILE=${POSITIONAL[1]:-}
+COMBINE_OUTPUT_FILE=${POSITIONAL[2]:-}
 
 AREA_A_INDENT="       "
 AREA_B_INDENT="            "
@@ -145,8 +161,68 @@ cobol_code_line_has() {
     [[ "$1" =~ ^.{6}[^*/] ]] && [[ "$1" == *"$2"* ]]
 }
 
+# Appends the shared tail of a DISPLAY-COVERAGE section to the named variable:
+# the covered-statement counter, the summary-statistics box, the raw *COV* dump
+# and the END OF REPORT closing. The instrumented program and the combine
+# program both end with this, so it lives in one place. In quiet mode the
+# summary box and the raw-data header are omitted, but the *COV* loop itself is
+# always emitted (the combine program needs it to merge).
+append_report_tail() {
+    local -n _tail_target="$1"
+    local quiet="$2"
+    local summary_box raw_header end_report blank
+
+    if ! $quiet; then
+        # Count covered statements, shown in the summary box. (Quiet mode skips
+        # all of this - it never displays the summary.)
+        _tail_target+="${AREA_B_INDENT}MOVE 0 TO COVERED-STMT\n"
+        _tail_target+="${AREA_B_INDENT}PERFORM VARYING COV-FLAGS-COUNTER FROM 1 BY 1\n"
+        _tail_target+="${AREA_B_INDENT}UNTIL COV-FLAGS-COUNTER > TOTAL-STMT\n"
+        _tail_target+="${AREA_B_INDENT}    IF COV-FLAGS(COV-FLAGS-COUNTER) = \"1\"\n"
+        _tail_target+="${AREA_B_INDENT}        ADD 1 TO COVERED-STMT END-IF\n"
+        _tail_target+="${AREA_B_INDENT}END-PERFORM\n"
+        _tail_target+="${AREA_B_INDENT}COMPUTE PERCENT-CALC =\n"
+        _tail_target+="${AREA_B_INDENT}    (COVERED-STMT / TOTAL-STMT) * 100\n"
+
+        summary_box=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    SUMMARY STATISTICS                           \"\n" '"')
+        _tail_target+="${BANNER_LINE}\n${summary_box}\n${BANNER_LINE}\n"
+        _tail_target+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    TOTAL STATEMENTS: \" TOTAL-STMT\n" '"')
+        _tail_target+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    COVERED STATEMENTS: \", COVERED-STMT\n" '"')
+        _tail_target+="${AREA_B_INDENT}MOVE PERCENT-CALC TO PERCENT-DISPLAY\n"
+        _tail_target+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    STATEMENT COVERAGE: \", PERCENT-DISPLAY \"%\"\n" '"')
+
+        raw_header=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    RAW COVERAGE DATA                                   \"\n" '"')
+        _tail_target+="${BANNER_LINE}\n${raw_header}\n${BANNER_LINE}\n"
+    fi
+
+    # Raw *COV* data, for the combine program to merge across runs. Each line is
+    # self-contained: *COV* <fingerprint> <offset of first flag> <chunk of flags>.
+    # Chunks are sized so every line fits COVERAGE_OUTPUT_WIDTH, so the output is
+    # never split, and the offset means lines can be merged in any order or
+    # interleaved with other output. "*" is the marker because it is invariant
+    # across EBCDIC code pages, unlike @ # $. UNSTRING without DELIMITED BY takes
+    # exactly as many flags as the chunk holds and advances the pointer by the
+    # number it actually took - so the logged offset always matches the data, and
+    # the last chunk is simply space-padded.
+    _tail_target+="${AREA_B_INDENT}MOVE 1 TO COV-RAW-POINTER\n"
+    _tail_target+="${AREA_B_INDENT}PERFORM UNTIL COV-RAW-POINTER > TOTAL-STMT\n"
+    _tail_target+="${AREA_B_INDENT}    MOVE COV-RAW-POINTER TO COV-RAW-OFFSET\n"
+    _tail_target+="${AREA_B_INDENT}    UNSTRING COV-FLAGS-OUTPUT INTO COV-RAW-CHUNK\n"
+    _tail_target+="${AREA_B_INDENT}        WITH POINTER COV-RAW-POINTER\n"
+    _tail_target+="${AREA_B_INDENT}    END-UNSTRING\n"
+    _tail_target+="${AREA_B_INDENT}    DISPLAY \"*COV* \" COV-FINGERPRINT \" \" COV-RAW-OFFSET \" \"\n"
+    _tail_target+="${AREA_B_INDENT}        COV-RAW-CHUNK\n"
+    _tail_target+="${AREA_B_INDENT}END-PERFORM\n"
+
+    end_report=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    END OF REPORT - $PROGRAM_NAME                                            \"" '"')
+    _tail_target+="${BANNER_LINE}\n${end_report}\n${BANNER_LINE}\n"
+    blank=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \" \"\n" '"')
+    _tail_target+="${blank}\n${blank}\n${blank}\n${blank}\n"
+    _tail_target+="${AREA_B_INDENT}.\n"
+}
+
 if [[ -z "$SOURCE_FILE" || -z "$OUTPUT_FILE" ]]; then
-    echo "Usage: $0 <source_file> <output_file> [<combine_output_file>]"
+    echo "Usage: $0 <source_file> <output_file> [<combine_output_file>] [--quiet]"
     exit 1
 fi
 
@@ -177,11 +253,22 @@ done
 
 # Setup a instantiated version of the procedure division with the coverage flags instrumented
 MODIFIED_PROCEDURE_DIVISION_LINES=""
-# This variable will hold the section that displays the code coverage report
-DISPLAY_COVERAGE_SECTION_LINES="${AREA_A_INDENT} DISPLAY-COVERAGE SECTION.\n"
+# The report is composed from a shared prefix (built below, once PROGRAM_NAME is
+# known) so quiet and non-quiet output provably share one source. The combine
+# program always embeds the FULL report; the instrumented program emits either
+# that full report (non-quiet) or a minimal prefix-only stub (quiet).
+REPORT_PREFIX="${AREA_A_INDENT} DISPLAY-COVERAGE SECTION.\n"
+FULL_DISPLAY_COVERAGE_SECTION_LINES=""
+DISPLAY_COVERAGE_SECTION_LINES=""
 
 # Counts how many executable verbs are found
 COVERAGE_INDEX=0
+# The instrumented lines (flag index + source), in order. This is the actual
+# statement-to-flag mapping the fingerprint identifies — it changes when the
+# source changes or when which lines get instrumented changes, but NOT when
+# the report display formatting changes (banners, [+]/[-] symbols, summary
+# box, quiet mode), since none of that affects how coverage is tracked.
+COVERAGE_TRACKING=""
 
 # Extract the program name directly from the file using sed regex
 PROGRAM_NAME=$(sed -nE 's/^.{6}[^*]PROGRAM-ID\.[[:space:]]*(.*)\..*/\1/p' "$SOURCE_FILE" | head -n 1)
@@ -201,11 +288,17 @@ COMBINE_PROGRAM_ID="COVCOMB"
 # Unless the caller gave a path, next to the instrumented program
 COMBINE_OUTPUT_FILE="${COMBINE_OUTPUT_FILE:-$(dirname "$OUTPUT_FILE")/${PROGRAM_NAME_CLEAN}-combine.cbl}"
 BANNER_LINE=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"****************************************************************************************\"" '"')
-HEADER_2=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    COVERAGE REPORT - $PROGRAM_NAME                                            \"" '"')
-DISPLAY_COVERAGE_SECTION_LINES+="${BANNER_LINE}\n${HEADER_2}\n${BANNER_LINE}\n"
+REPORT_HEADER=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    COVERAGE REPORT - $PROGRAM_NAME                                            \"" '"')
+# The opening lines of every report (section + banner + report title) - the
+# instrumented program and the combine program both start with this. Built in
+# one place so the two can't drift apart.
+REPORT_PREFIX+="${BANNER_LINE}\n${REPORT_HEADER}\n${BANNER_LINE}\n"
+# Seed the combine output with the shared prefix: the loop composes the rest of
+# the full report onto it.
+FULL_DISPLAY_COVERAGE_SECTION_LINES="$REPORT_PREFIX"
 
 # Define keywords that trigger a coverage check - expand as needed
-EXECUTABLE_KEYWORDS="^.{6}[^*][ ]{3}[ ]*(MOVE|ADD|COMPUTE|DISPLAY |PERFORM |CALL |GOBACK |STRING |INSPECT |UNSTRING |ACCEPT |DIVIDE |MULTIPLY |SUBTRACT |SET |OPEN |CLOSE |CONTINUE |WRITE |GO )"
+EXECUTABLE_KEYWORDS="^.{6}[^*][ ]{3}[ ]*(MOVE|ADD|COMPUTE|DISPLAY |PERFORM |CALL |GOBACK |STRING |INSPECT |UNSTRING |ACCEPT |DIVIDE |MULTIPLY |SUBTRACT |SET |OPEN |CLOSE |CONTINUE|WRITE |GO )"
 # Control statements that precede an exit or jump
 CONTROL_KEYWORDS="STOP[[:space:]]*RUN|GO[[:space:]]*BACK"
 
@@ -217,6 +310,11 @@ else
     COVERAGE_LOOP_END=${#SOURCE_FILE_LINES[@]}
 fi
 
+# The loop builds the body every report shares after the prefix: the [+] / [-]
+# procedure listing. Non-quiet output is that listing plus a summary and the
+# raw *COV* data; quiet output is the shared prefix alone plus the *COV* dump.
+# FULL_DISPLAY_COVERAGE_SECTION_LINES (seeded with REPORT_PREFIX) accumulates the
+# full report for the combine program.
 for (( i=$PROCEDURE_DIVISION_INDEX; i<${COVERAGE_LOOP_END}; i++ )); do
     LINE="${SOURCE_FILE_LINES[$i]}"
     # Determine the appropriate quote character based on the original line content.
@@ -234,6 +332,9 @@ for (( i=$PROCEDURE_DIVISION_INDEX; i<${COVERAGE_LOOP_END}; i++ )); do
         # Advance the coverage index
         ((COVERAGE_INDEX++))
 
+        # Record this instrumented line for the fingerprint
+        COVERAGE_TRACKING+="$COVERAGE_INDEX:$LINE\n"
+
         # If the line is executable, add a flag tracker at the updated index
         MODIFIED_PROCEDURE_DIVISION_LINES+="${AREA_B_INDENT} MOVE \"1\" TO COV-FLAGS($COVERAGE_INDEX)\n"
 
@@ -244,82 +345,44 @@ for (( i=$PROCEDURE_DIVISION_INDEX; i<${COVERAGE_LOOP_END}; i++ )); do
         # Add the original line back in
         MODIFIED_PROCEDURE_DIVISION_LINES+="$LINE\n"
 
-        # Build the corresponding entry in the coverage report section
-        DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} IF COV-FLAGS($COVERAGE_INDEX) = \"1\"\n"
-        DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT}     DISPLAY ${q_char}[+] $ESCAPED_LINE${q_char}\n" "${q_char}")
-        DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} ELSE\n"
-        DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT}     DISPLAY ${q_char}[-] $ESCAPED_LINE${q_char}\n" "${q_char}")
-        DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} END-IF\n"
+        FULL_DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} IF COV-FLAGS($COVERAGE_INDEX) = \"1\"\n"
+        FULL_DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT}     DISPLAY ${q_char}[+] $ESCAPED_LINE${q_char}\n" "${q_char}")
+        FULL_DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} ELSE\n"
+        FULL_DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT}     DISPLAY ${q_char}[-] $ESCAPED_LINE${q_char}\n" "${q_char}")
+        FULL_DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} END-IF\n"
 
     else
-        # If not an executable line (e.g., comment or label), just pass it through to both 
+        # If not an executable line (e.g., comment or label), pass it through
+        # to the instrumented program and include its DISPLAY in the combine
+        # report.
         MODIFIED_PROCEDURE_DIVISION_LINES+="$LINE\n"
-        DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT}     DISPLAY ${q_char}    ${ESCAPED_LINE}${q_char}\n" "${q_char}")
+        FULL_DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT}     DISPLAY ${q_char}    ${ESCAPED_LINE}${q_char}\n" "${q_char}")
     fi
-done  
+done
 
-# At this point the DISPLAY COVERAGE section has displays for all permutations of the procedure division
-# At the end of the display coverage we need to display a summary
+append_report_tail FULL_DISPLAY_COVERAGE_SECTION_LINES false
 
-# Fingerprint the coverage mapping. Raw coverage data is only meaningful against
-# the exact statement-to-flag mapping it was produced with. The report text so
-# far embeds the procedure division source and marks which lines carry a flag,
-# so its checksum changes whenever the source or the precompiler's choice of
-# instrumented lines changes - letting the combine program reject stale data.
-COVERAGE_FINGERPRINT=$(printf "%b" "$DISPLAY_COVERAGE_SECTION_LINES" | cksum | awk '{printf "%010d", $1}')
+# Fingerprint the coverage mapping. The fingerprint is the checksum of the
+# instrumented lines (flag index + source), which is the actual statement-to-flag
+# mapping: it changes when the source or the precompiler's choice of instrumented
+# lines changes (so the combine program rejects stale data), but it does NOT change
+# with report display formatting (banners, [+]/[-] symbols, summary boxes, quiet
+# mode) since that is irrelevant to how the coverage data is tracked.
+COVERAGE_FINGERPRINT=$(printf "%b" "$PROGRAM_NAME\n$COVERAGE_TRACKING" | cksum | awk '{printf "%010d", $1}')
 
-# Calculate statistics
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"MOVE 0 TO COVERED-STMT\n"
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"PERFORM VARYING COV-FLAGS-COUNTER FROM 1 BY 1 \n"
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"UNTIL COV-FLAGS-COUNTER > TOTAL-STMT\n"
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"    IF COV-FLAGS(COV-FLAGS-COUNTER) = \"1\"\n"
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"        ADD 1 TO COVERED-STMT END-IF \n"
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"END-PERFORM\n"
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"COMPUTE PERCENT-CALC = \n"
-DISPLAY_COVERAGE_SECTION_LINES+=${AREA_B_INDENT}"(COVERED-STMT / TOTAL-STMT) * 100\n"
-
-# Final Summary Box
-FOOTER_2=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    SUMMARY STATISTICS                           \"\n" '"')
-DISPLAY_COVERAGE_SECTION_LINES+="${BANNER_LINE}\n${FOOTER_2}\n${BANNER_LINE}\n"
-
-# Display calculated output
-DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    TOTAL STATEMENTS: \" TOTAL-STMT\n" '"')
-DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    COVERED STATEMENTS: \", COVERED-STMT\n" '"')
-# Displayed through an edited field - PERCENT-CALC's V is an implied decimal
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} MOVE PERCENT-CALC TO PERCENT-DISPLAY\n"
-DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    STATEMENT COVERAGE: \", PERCENT-DISPLAY \"%\"\n" '"')
-
-# Raw coverage data, for the combine program to merge across runs. Each line
-# is self-contained: *COV* <fingerprint> <offset of first flag> <chunk of flags>
-# Chunks are sized so every line fits COVERAGE_OUTPUT_WIDTH, so the output is
-# never split, and the offset means lines can be merged in any order or
-# interleaved with other output. "*" is used as the marker because it is
-# invariant across EBCDIC code pages, unlike @ # $.
-# UNSTRING without DELIMITED BY takes exactly as many flags as the chunk holds
-# and advances the pointer by the number it actually took - so the logged
-# offset always matches the data, and the last chunk is simply space-padded.
-RCOV_2=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    RAW COVERAGE DATA                                   \"\n" '"')
-DISPLAY_COVERAGE_SECTION_LINES+="${BANNER_LINE}\n${RCOV_2}\n${BANNER_LINE}\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} MOVE 1 TO COV-RAW-POINTER\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} PERFORM UNTIL COV-RAW-POINTER > TOTAL-STMT\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT}     MOVE COV-RAW-POINTER TO COV-RAW-OFFSET\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT}     UNSTRING COV-FLAGS-OUTPUT INTO COV-RAW-CHUNK\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT}         WITH POINTER COV-RAW-POINTER\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT}     END-UNSTRING\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT}     DISPLAY \"*COV* \" COV-FINGERPRINT \" \" COV-RAW-OFFSET \" \"\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT}         COV-RAW-CHUNK\n"
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} END-PERFORM\n"
-
-# Final closing of the section
-HEADER_2=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \"    END OF REPORT - $PROGRAM_NAME                                            \"" '"')
-DISPLAY_COVERAGE_SECTION_LINES+="${BANNER_LINE}\n${HEADER_2}\n${BANNER_LINE}\n" 
-DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \" \"\n" '"')
-DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \" \"\n" '"')
-DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \" \"\n" '"')
-DISPLAY_COVERAGE_SECTION_LINES+=$(cobol_wrap_display "${AREA_B_INDENT} DISPLAY \" \"\n" '"')
-
-# Add a period to cap the coverage section definition
-DISPLAY_COVERAGE_SECTION_LINES+="${AREA_B_INDENT} .\n"
+if ! $QUIET; then
+    # Non-quiet: the instrumented program's report IS the full report - prefix
+    # + procedure listing (loop) + summary + *COV* data (tail), all composed
+    # above into a single variable.
+    DISPLAY_COVERAGE_SECTION_LINES=$FULL_DISPLAY_COVERAGE_SECTION_LINES
+else
+    # Quiet: the instrumented program gets a minimal report - the shared prefix
+    # plus the raw *COV* dump and END OF REPORT the combine program needs to
+    # merge. No procedure listing, no summary, no counter computation. (The
+    # full report is still available via the combine program.)
+    DISPLAY_COVERAGE_SECTION_LINES="$REPORT_PREFIX"
+    append_report_tail DISPLAY_COVERAGE_SECTION_LINES true
+fi
 
 # Append the report section to the end of the modified procedure division
 MODIFIED_PROCEDURE_DIVISION_LINES+="$DISPLAY_COVERAGE_SECTION_LINES"
@@ -566,7 +629,7 @@ COMBINE_COVERAGE_LINES+="${AREA_B_INDENT}    END-IF\n"
 COMBINE_COVERAGE_LINES+="${AREA_B_INDENT}    ADD 1 TO COV-FLAGS-COUNTER\n"
 COMBINE_COVERAGE_LINES+="${AREA_B_INDENT}END-PERFORM\n"
 COMBINE_COVERAGE_LINES+="${AREA_B_INDENT}.\n"
-COMBINE_COVERAGE_LINES+="$DISPLAY_COVERAGE_SECTION_LINES"
+COMBINE_COVERAGE_LINES+="$FULL_DISPLAY_COVERAGE_SECTION_LINES"
 
 printf "%b" "$COMBINE_COVERAGE_LINES" > "$COMBINE_OUTPUT_FILE"
 
